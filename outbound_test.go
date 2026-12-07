@@ -112,3 +112,28 @@ func TestDialer(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+func TestTransport(t *testing.T) {
+	t.Parallel()
+	srv := server(t, ok)
+
+	tr := outbound.Transport(outbound.Options{AnyPort: true})
+	if tr.Proxy != nil {
+		t.Errorf("Proxy should be nil to prevent bypassing IP checks")
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32", tr.MaxIdleConnsPerHost)
+	}
+
+	blocked := &http.Client{Transport: tr}
+	if _, err := blocked.Get(srv.URL); !errors.Is(err, outbound.ErrForbidden) {
+		t.Fatalf("loopback transport: got %v, want ErrForbidden", err)
+	}
+
+	allowed := &http.Client{Transport: outbound.Transport(local)}
+	resp, err := allowed.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("allowed transport: %v", err)
+	}
+	resp.Body.Close()
+}

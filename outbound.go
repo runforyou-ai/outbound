@@ -1,18 +1,21 @@
-// Package outbound 创建只能访问公网地址的 HTTP 客户端，用于请求由用户或租户填写的地址，
-// 例如 webhook 端点、网页抓取和自定义工具，防止服务端请求伪造（SSRF）：
+// Package outbound 提供防服务端请求伪造（SSRF）的网络连接原语，用于请求由用户或租户填写的地址，
+// 例如 webhook 端点、网页抓取、外部媒体拉取与自定义工具：
 // 有人填写 http://169.254.169.254/、http://10.0.0.5/ 这类地址，借服务器访问云厂商的元数据接口或内网服务。
 //
 //	client := outbound.New(outbound.Options{Timeout: 10 * time.Second})
 //	resp, err := client.Get(url)
 //	if errors.Is(err, outbound.ErrForbidden) { ... } // 目标是内网地址，重试也没有用
 //
+// 配合 go.laravel.com/httpclient 使用时，直接把 Transport 传入 httpclient.Transport：
+//
+//	safe := httpclient.Transport(outbound.Transport(outbound.Options{})).
+//		RetryWhen(func(err error, _ int) bool { return !errors.Is(err, outbound.ErrForbidden) })
+//
 // 地址在域名解析之后、建立连接之前检查（net.Dialer.Control），检查的是真正要连接的 IP：
 // 域名临时解析到内网地址（DNS 重绑定）、重定向到内网地址都会被拒绝。
 // 拒绝的地址取自 IANA 的特殊用途地址登记表，由 code.dny.dev/ssrf 维护，包括内网、回环、链路本地、
 // 运营商级 NAT（100.64.0.0/10，阿里云的元数据接口 100.100.100.200 在其中）、组播、保留地址，
 // 以及可以内嵌 IPv4 地址的 NAT64、6to4 等 IPv6 前缀。
-//
-// Retry 包装传输层，在连接失败、429、502、503、504 时重试可以安全重复的请求。
 package outbound
 
 import (
@@ -48,17 +51,21 @@ func Dialer(opts Options) *net.Dialer {
 	return &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: control(opts)}
 }
 
-// New 返回只能访问公网地址的 HTTP 客户端。连接参数与 http.DefaultTransport 相同（包括 HTTP/2），
-// 只是在建立每个连接之前检查地址，并且不使用代理：经过 HTTP_PROXY 等代理时，连接的是代理的地址，
-// 无法检查真正的目标。需要经代理访问外网的部署，请在代理上做同样的限制。
-//
-// 客户端跟随重定向（最多 10 次），每次重定向建立的连接同样经过检查；要关闭跟随时设置 CheckRedirect。
-func New(opts Options) *http.Client {
+// Transport 返回只能连接公网地址的 *http.Transport，连接参数与 http.DefaultTransport 相同（包括 HTTP/2），
+// 在建立每个连接前检查真实目标 IP 与端口，且禁用环境代理（Proxy = nil）：经过 HTTP_PROXY 等代理时连接的是代理地址，
+// 无法检查真正的目标。适合直接传入 net/http.Client 或 Laravel Go httpclient.Transport(...)。
+func Transport(opts Options) *http.Transport {
 	dialer := Dialer(opts)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = dialer.DialContext
 	transport.MaxIdleConnsPerHost = 32 // 避免对同一外部主机并发请求时频繁重建连接
+	return transport
+}
+
+// New 返回只能访问公网地址的 HTTP 客户端，底层使用 Transport(opts)。
+// 客户端跟随重定向（最多 10 次），每次重定向建立的连接同样经过检查；要关闭跟随时设置 CheckRedirect。
+func New(opts Options) *http.Client {
 	timeout := opts.Timeout
 	switch {
 	case timeout == 0:
@@ -66,22 +73,7 @@ func New(opts Options) *http.Client {
 	case timeout < 0:
 		timeout = 0
 	}
-	return &http.Client{Transport: transport, Timeout: timeout}
-}
-
-// Trusted 返回调用受信任固定上游（例如云厂商短信、验证码 API）的 HTTP 客户端。
-// 它尊重环境变量代理（HTTP_PROXY/HTTPS_PROXY）并允许访问云上 VPC 内网地址，只提供连接池与超时控制；
-// 请求用户或租户提供的任意 URL 时使用 New 防止 SSRF。
-func Trusted(timeout time.Duration) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = 32
-	switch {
-	case timeout == 0:
-		timeout = DefaultTimeout
-	case timeout < 0:
-		timeout = 0
-	}
-	return &http.Client{Transport: transport, Timeout: timeout}
+	return &http.Client{Transport: Transport(opts), Timeout: timeout}
 }
 
 // control 返回检查连接地址的 net.Dialer.Control。
